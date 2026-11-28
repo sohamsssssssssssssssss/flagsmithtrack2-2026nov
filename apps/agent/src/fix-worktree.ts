@@ -2,9 +2,9 @@ import { execFile, spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 import { PORTS, type CheckoutReplay } from "@blast/shared";
-import { measure, redactFixText, type Progress } from "./fixer.js";
+import { measure, NoOpPatch, redactFixText, type Progress } from "./fixer.js";
 
 const exec = promisify(execFile);
 const sandbox = "/usr/bin/sandbox-exec";
@@ -23,6 +23,15 @@ export async function fixBase(root: string, files: string[]) {
 
 export function committedSource(root: string, base: string, file: string) {
   return command(root, "git", ["show", `${base}:${file}`]);
+}
+
+export function validationFailure(name: string, output: { stdout?: string; stderr?: string }) {
+  const lines = stripVTControlCharacters((output.stdout ?? "") + "\n" + (output.stderr ?? ""))
+    .split("\n").map((line) => line.trim());
+  const failures = lines.filter((line) => /^FAIL\s+/.test(line));
+  const details = lines.filter((line) => /error TS\d+|^(?:AssertionError|Error):|^(?:Test Files|Tests).*failed/.test(line));
+  const relevant = [...new Set([...failures, ...details])].slice(0, 6);
+  return redactFixText(`pnpm ${name} failed${relevant.length ? `: ${relevant.join(" | ")}` : ""}`).slice(0, 600);
 }
 
 function sandboxProfile(root: string, worktree: string) {
@@ -111,16 +120,12 @@ export function fixWorktree(options: {
         await command(directory, "git", ["apply", "--recount", "--check", patch]);
         await command(directory, "git", ["apply", "--recount", patch]);
       } catch { throw new Error("The unified diff did not apply to the committed source"); }
+      if (!(await command(directory, "git", ["diff", "--name-only", "-z"]))) throw new NoOpPatch();
     });
     for (const name of ["build", "test"]) {
       await measure(progress, name === "build" ? "Build" : "Tests", attempt, async () => {
         try { await command(directory, sandbox, ["-p", profile, "pnpm", name], 120_000, env); }
-        catch (error) {
-          const output = error as { stdout?: string; stderr?: string };
-          const relevant = (output.stdout ?? "").concat("\n", output.stderr ?? "").split("\n")
-            .filter((line) => /error TS\d+|AssertionError|Test Files.*failed|Tests.*failed/.test(line)).slice(0, 6);
-          throw new Error(redactFixText(`pnpm ${name} failed${relevant.length ? `: ${relevant.join(" ")}` : ""}`).slice(0, 600));
-        }
+        catch (error) { throw new Error(validationFailure(name, error as { stdout?: string; stderr?: string })); }
       });
     }
     await measure(progress, "Replay", attempt, () => replayCheckout(directory, profile, env, flag, replay));

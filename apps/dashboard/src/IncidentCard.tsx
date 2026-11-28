@@ -8,10 +8,11 @@ type Props = {
   onDecision: (id: number, decision: "approve" | "reject", approver: string) => Promise<void>;
   onStartRollout?: (id: number) => Promise<void>;
   onRequeueRollout?: (id: number, requestedBy: string) => Promise<void>;
+  onRetryFix?: (id: number, actor: string) => Promise<void>;
   onPropose?: (incidentId: number, flag: string) => Promise<void>;
 };
 
-export function IncidentCard({ incident, evidence, now, onDecision, onPropose, onStartRollout, onRequeueRollout }: Props) {
+export function IncidentCard({ incident, evidence, now, onDecision, onPropose, onStartRollout, onRequeueRollout, onRetryFix }: Props) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -116,7 +117,8 @@ export function IncidentCard({ incident, evidence, now, onDecision, onPropose, o
         <li className={recovered ? "done" : action?.outcome === "not_recovered" ? "failed" : ""}>
           {action?.outcome === "not_recovered" ? "Not recovered" : "Recovered"}</li>
       </ol>}
-      {incident.fix && <FixPanel job={incident.fix} now={now} decide={onDecision} />}
+      {incident.fix && <FixPanel job={incident.fix} now={now} decide={onDecision}
+        retry={onRetryFix && ((actor) => onRetryFix(incident.id, actor))} />}
       {onStartRollout && <RolloutStrip incident={incident} now={now} start={onStartRollout} requeue={onRequeueRollout} decide={onDecision} />}
       {error && <p role="alert" className="failure">{error}</p>}
     </div>

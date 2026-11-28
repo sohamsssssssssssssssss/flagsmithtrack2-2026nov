@@ -93,6 +93,14 @@ export function buildServer(db: DB, bus = new EventEmitter(), workflow?: {
       const id = Number(req.params.id);
       return { ...incidents.get(id), rollout: workflow.rollouts?.get(id) ?? null, fix: workflow.fixes?.get(id) ?? null };
     });
+    if (workflow.fixes) {
+      const fixes = workflow.fixes;
+      app.post<{ Params: { id: string }; Body: { actor: string } }>("/api/incidents/:id/fix/retry", {
+        schema: { body: { type: "object", required: ["actor"], properties: {
+          actor: { type: "string", pattern: "\\S", maxLength: 200 },
+        } } },
+      }, (req) => fixes.retry(Number(req.params.id), req.body.actor.trim()));
+    }
     if (workflow.rollouts) {
       const rollouts = workflow.rollouts;
       app.post<{ Params: { id: string } }>("/api/incidents/:id/rollout", (req) => rollouts.start(Number(req.params.id)));
