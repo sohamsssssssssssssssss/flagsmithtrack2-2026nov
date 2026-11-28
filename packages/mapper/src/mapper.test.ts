@@ -1,4 +1,7 @@
 import { fileURLToPath } from "node:url";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { parse } from "@babel/parser";
 import { expect, it } from "vitest";
 import { mapFlags } from "./index.js";
 
@@ -20,7 +23,19 @@ it("maps SDK calls, computed properties, guards, routes, helper arguments and im
 
 it("snapshots the real shop's checkout mapping", async () => {
   const map = await mapFlags(repo, ["new_checkout"]);
-  expect(map.flags.new_checkout).toMatchSnapshot();
-  expect(map.flags.new_checkout?.routes).toContain("/api/checkout");
-  expect(map.flags.new_checkout?.files).toContain("apps/demo-shop/api/src/checkout/applyDiscount.ts");
+  const checkout = map.flags.new_checkout!;
+  const file = "apps/demo-shop/api/src/checkout/applyDiscount.ts";
+  const source = await readFile(join(repo, file), "utf8");
+  const declaration = parse(source, { sourceType: "module", plugins: ["typescript"] }).program.body.find((node) =>
+    node.type === "ExportNamedDeclaration" && node.declaration?.type === "FunctionDeclaration" &&
+    node.declaration.id?.name === "applyDiscount");
+  const discount = checkout.hits.find((hit) => hit.file === file);
+  expect(declaration?.loc).toBeDefined();
+  expect(discount?.function_range?.end_line).toBe(declaration?.loc?.end.line);
+  expect({
+    ...checkout,
+    hits: checkout.hits.map((hit) => hit === discount ? {
+      ...hit, function_range: { ...hit.function_range, end_line: "end of applyDiscount" },
+    } : hit),
+  }).toMatchSnapshot();
 });

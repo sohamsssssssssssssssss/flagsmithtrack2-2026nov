@@ -5,13 +5,15 @@ type Props = {
   job: FixJob;
   now: number;
   decide: (id: number, decision: "approve" | "reject", approver: string) => Promise<void>;
+  retry?: (actor: string) => Promise<void>;
 };
 
-export function FixPanel({ job, now, decide }: Props) {
+export function FixPanel({ job, now, decide, retry }: Props) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const expired = job.proposal_status === "expired" || (job.status === "pending" && job.expires_ts <= now);
+  const canRetry = job.status === "no_safe_fix" && retry;
   const label = expired ? "Expired" : ({
     pending: "Approval needed", running: "Validating", pr_open: "PR open",
     no_safe_fix: "No safe fix found", publish_failed: "Publishing failed", rejected: "Rejected",
@@ -23,20 +25,24 @@ export function FixPanel({ job, now, decide }: Props) {
         {label}
       </span>
     </div>
-    {job.status === "pending" && !expired && <form className="approval" onSubmit={async (event) => {
+    {((job.status === "pending" && !expired) || canRetry) && <form className="approval" onSubmit={async (event) => {
       event.preventDefault();
       if (!name.trim() || busy) return;
       const reject = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "reject";
       setBusy(true); setError("");
-      try { await decide(job.id, reject ? "reject" : "approve", name.trim()); }
+      try {
+        if (canRetry) await canRetry(name.trim());
+        else await decide(job.id, reject ? "reject" : "approve", name.trim());
+      }
       catch (failure) { setError(failure instanceof Error ? failure.message : "Fix decision failed"); }
       finally { setBusy(false); }
     }}>
-      <p className="muted">Approval asks the LLM to propose a patch and can open a GitHub PR if validation passes.</p>
-      <label htmlFor="fix-approver">Fix approver name</label>
+      <p className="muted">{canRetry ? "Request a new fix proposal for approval." :
+        "Approval asks the LLM to propose a patch and can open a GitHub PR if validation passes."}</p>
+      <label htmlFor="fix-approver">{canRetry ? "Requested by" : "Fix approver name"}</label>
       <input id="fix-approver" value={name} onChange={(event) => setName(event.target.value)} required maxLength={200} />
-      <div><button className="primary" value="approve" disabled={busy || !name.trim()}>Approve fix attempt</button>
-        <button value="reject" disabled={busy || !name.trim()}>Reject</button></div>
+      <div><button className="primary" disabled={busy || !name.trim()}>{canRetry ? "Retry fix" : "Approve fix attempt"}</button>
+        {!canRetry && <button value="reject" disabled={busy || !name.trim()}>Reject</button>}</div>
     </form>}
     {job.model && <small className="muted">Model <code>{job.model}</code></small>}
     {job.steps.length > 0 && <ol className="steps" aria-label="Fix validation progress">

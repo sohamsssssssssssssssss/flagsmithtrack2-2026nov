@@ -20,6 +20,7 @@ type StoredProposal = { id: number; incident_id: number; payload_json: string; s
 type SavedError = { id: number; message: string; stack: string; replay_json: string; flags_json: string };
 
 const flagOff = (state: FlagLiveState) => !state.enabled && state.overrides.every((override) => !override.enabled);
+const fixApprovalMs = 600_000;
 const fixHash = (id: number, payload: Payload, state: FlagLiveState) => createHash("sha256")
   .update(JSON.stringify([snapshotHash(id, payload.feature_id, state), payload.base, payload.error_id])).digest("hex");
 
@@ -34,11 +35,24 @@ export function buildFixJobs(db: DB, client: Pick<FlagsmithClient, "getState">,
   function get(incident: number) {
     const row = db.prepare(`SELECT p.id,p.status AS proposal_status,p.expires_ts,p.approver,j.* FROM proposals p
       JOIN fix_jobs j ON j.proposal_id=p.id WHERE p.incident_id=? ORDER BY p.id DESC LIMIT 1`).get(incident) as
-      ({ steps_json: string } & Record<string, unknown>) | undefined;
+      ({ id: number; status: string; steps_json: string; reason: string | null } & Record<string, unknown>) | undefined;
     if (!row) return null;
     const { steps_json, ...result } = row;
-    return { ...result, steps: JSON.parse(steps_json) as FixStep[] };
+    return { ...result, reason: result.reason && redactFixText(result.reason),
+      steps: (JSON.parse(steps_json) as FixStep[]).map((step) =>
+        step.reason ? { ...step, reason: redactFixText(step.reason) } : step) };
   }
+
+  const enqueue = db.transaction((incident: number, payload: Payload, state: FlagLiveState) => {
+    const now = Date.now();
+    const inserted = db.prepare(`INSERT OR IGNORE INTO proposals(incident_id,kind,payload_json,snapshot_hash,created_ts,expires_ts,status)
+      VALUES (?,'fix_pr',?,?,?,?,'pending')`).run(incident, JSON.stringify(payload), fixHash(incident, payload, state),
+      now, now + fixApprovalMs);
+    if (!inserted.changes) return null;
+    const id = Number(inserted.lastInsertRowid);
+    db.prepare("INSERT INTO fix_jobs(proposal_id,status) VALUES (?,'pending')").run(id);
+    return { id, incident_id: incident, kind: "fix_pr", flag: payload.flag };
+  });
 
   const candidates = db.prepare(`SELECT p.incident_id,p.payload_json,a.verify_json,i.evidence_json,a.ts AS disabled_at
     FROM proposals p JOIN actions a ON a.proposal_id=p.id JOIN incidents i ON i.id=p.incident_id
@@ -67,22 +81,50 @@ export function buildFixJobs(db: DB, client: Pick<FlagsmithClient, "getState">,
         const base = await fixBase(ROOT, mapping.files).catch(() => null);
         if (!base || base !== map.get()?.sha) continue;
         const payload = { flag, feature_id, evidence, base, error_id: sample.id };
-        const now = Date.now();
-        const proposal = db.transaction(() => {
-          const inserted = db.prepare(`INSERT OR IGNORE INTO proposals(incident_id,kind,payload_json,snapshot_hash,created_ts,expires_ts,status)
-            VALUES (?,'fix_pr',?,?,?,?,'pending')`).run(row.incident_id, JSON.stringify(payload), fixHash(row.incident_id, payload, state),
-            now, now + 600_000);
-          if (!inserted.changes) return null;
-          const id = Number(inserted.lastInsertRowid);
-          db.prepare("INSERT INTO fix_jobs(proposal_id,status) VALUES (?,'pending')").run(id);
-          return { id, incident_id: row.incident_id, kind: "fix_pr", flag };
-        })();
+        const proposal = enqueue(row.incident_id, payload, state);
         if (proposal) {
           log("proposal_created", { proposal });
           bus.emit("proposal_created", proposal);
         }
       }
     } finally { scanning = false; }
+  }
+
+  async function retry(incident: number, actor: string) {
+    const job = get(incident);
+    if (!job) throw new DecisionError("Fix job not found", 404);
+    const previous = load(job.id);
+    if (job.status !== "no_safe_fix" || previous?.status !== "failed") {
+      throw new DecisionError("The latest fix job is not eligible for retry");
+    }
+    const payload = JSON.parse(previous.payload_json) as Payload;
+    const current = map.get();
+    const files = current?.flags[payload.flag]?.files;
+    if (!files?.length) throw new DecisionError("Flag mapping is unavailable");
+    const base = await fixBase(ROOT, files).catch(() => null);
+    if (!base || base !== current?.sha) throw new DecisionError("Flag mapping does not match committed source");
+    if (base !== payload.base) {
+      const matched = await Promise.all(files.map(async (file) => {
+        const [before, after] = await Promise.all([committedSource(ROOT, payload.base, file), committedSource(ROOT, base, file)]);
+        return before === after;
+      })).then((matches) => matches.every(Boolean)).catch(() => false);
+      if (!matched) throw new DecisionError("Mapped source changed since the failed fix");
+    }
+    const state = await client.getState(payload.feature_id).catch(() => {
+      throw new DecisionError("Could not read live flag state", 502);
+    });
+    if (!flagOff(state) || fixHash(incident, payload, state) !== previous.snapshot_hash) {
+      throw new DecisionError("Flag state changed since the failed fix");
+    }
+    const proposal = db.transaction(() => {
+      if (get(incident)?.id !== previous.id) throw new DecisionError("The latest fix job changed");
+      const next = enqueue(incident, { ...payload, base }, state);
+      if (!next) throw new DecisionError("Incident already has a pending proposal");
+      return next;
+    })();
+    log("fix_retry_requested", { incident_id: incident, previous_proposal_id: previous.id, proposal, actor });
+    bus.emit("proposal_created", proposal);
+    return proposal;
   }
 
   function pending(id: number) {
@@ -125,7 +167,7 @@ export function buildFixJobs(db: DB, client: Pick<FlagsmithClient, "getState">,
       db.prepare("UPDATE fix_jobs SET model=? WHERE proposal_id=?").run(model.model, p.id);
       const repo = process.env.GITHUB_REPO?.trim() || "sohamsssssssssssssssss/flagsmithtrack2-2026nov";
       const replay = CheckoutReplay.parse(JSON.parse(sample.replay_json));
-      const work = fixWorktree({ root: ROOT, directory: join(BLAST_DIR, "sandboxes", String(p.incident_id)),
+      const work = fixWorktree({ root: ROOT, directory: join(BLAST_DIR, "sandboxes", `${p.incident_id}-${p.id}`),
         base: payload.base, flag: payload.flag, incident: p.incident_id, replay, progress, repo });
       const allowed = mapping.files.filter((file) => /^apps\/demo-shop\/api\/src\/[\w./-]+\.ts$/.test(file));
       const result = await findSafePatch(allowed, async (feedback) => {
@@ -148,7 +190,7 @@ export function buildFixJobs(db: DB, client: Pick<FlagsmithClient, "getState">,
         `- Error: ${sample.message.slice(0, 500)}`, "",
         "Project stack:", ...frames.map((line) => "    " + line), "",
         "## Diff summary", "",
-        `${result.paths.length} file(s), +${counts("+")} / -${counts("-")} lines (LLM ${model.model}, attempt ${result.attempt} of 3):`,
+        `${result.paths.length} file(s), +${counts("+")} / -${counts("-")} lines (LLM ${model.model}, attempt ${result.attempt}):`,
         ...result.paths.map((file) => "- " + file), "",
         "```diff", result.diff.trimEnd(), "```", "",
         "## Validation (isolated git worktree)", "",
@@ -217,5 +259,5 @@ export function buildFixJobs(db: DB, client: Pick<FlagsmithClient, "getState">,
     return { id, outcome: "rejected" };
   }
 
-  return { get, isFix, approve, reject, tick };
+  return { get, isFix, approve, reject, retry, tick };
 }

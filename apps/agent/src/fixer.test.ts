@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { validationFailure } from "./fix-worktree.js";
 import { createFixModel, findSafePatch, fixContext, measure, normalizeDiff, patchFiles, projectFrames } from "./fixer.js";
 
 const file = "apps/demo-shop/api/src/checkout/applyDiscount.ts";
@@ -52,6 +53,39 @@ it("feeds replay failures back to the model and stops after two retries", async 
   expect(validate).toHaveBeenCalledTimes(3);
   expect(String(request.mock.calls[1]?.[1]?.body)).toContain("Validation failure");
   expect(String(request.mock.calls[2]?.[1]?.body)).toContain("HTTP 500");
+});
+
+it("retries empty and context-only responses without using a validation attempt", async () => {
+  const { request, client } = await model([good, "", patch(file, " const { code } = promotion;"), good, good]);
+  const validate = vi.fn()
+    .mockRejectedValueOnce(new Error("Test name: checkout"))
+    .mockRejectedValueOnce(new Error("Replay failed"))
+    .mockResolvedValueOnce(undefined);
+  const result = await findSafePatch([file], (reason) => client.patch("Flag", reason), validate, () => {});
+  expect(result.attempt).toBe(5);
+  expect(validate.mock.calls.map((call) => call[2])).toEqual([1, 4, 5]);
+  const retryPrompt = String(request.mock.calls[3]?.[1]?.body);
+  expect(retryPrompt).toContain("actual additions or removals");
+  expect(retryPrompt).toContain("Test name: checkout");
+});
+
+it("bounds retries when the model keeps returning empty responses", async () => {
+  const { request, client } = await model([]);
+  const validate = vi.fn();
+  await expect(findSafePatch([file], (reason) => client.patch("Flag", reason), validate, () => {}))
+    .rejects.toThrow("Attempt 5: The response made no source changes");
+  expect(request).toHaveBeenCalledTimes(5);
+  expect(validate).not.toHaveBeenCalled();
+});
+
+it("preserves the failing Vitest name and snapshot error without terminal escapes", () => {
+  const message = validationFailure("test", {
+    stdout: " \u001b[31mTest Files \u001b[1m1 failed\u001b[0m",
+    stderr: "\u001b[41m FAIL \u001b[0m packages/mapper/src/mapper.test.ts > snapshots the real shop's checkout mapping\nError: Snapshot mismatched",
+  });
+  expect(message).toContain("snapshots the real shop's checkout mapping");
+  expect(message).toContain("Error: Snapshot mismatched");
+  expect(message).not.toContain("\u001b");
 });
 
 it("caps mapped context and keeps only project stack frames", async () => {

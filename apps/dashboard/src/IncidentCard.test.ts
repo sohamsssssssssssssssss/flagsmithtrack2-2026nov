@@ -26,7 +26,7 @@ const action: Action = {
 const render = (item: IncidentDetail | null = incident, time = now) => renderToStaticMarkup(
   createElement(IncidentCard, {
     incident: item, evidence: { simulated: true, route: "/api/checkout", frame: "checkout/applyDiscount.ts:6" },
-    now: time, onDecision: async () => {},
+    now: time, onDecision: async () => {}, onRetryFix: async () => {},
   }),
 );
 
@@ -71,6 +71,16 @@ describe("incident card", () => {
     expect(html).toContain("Gathering evidence… need more data");
     expect(html).toContain("Evidence: 100 flag-on checkouts, 250 flag-off");
     expect(html).not.toContain('value="approve"');
+  });
+
+  it("offers a fresh fix proposal after no safe fix was found", () => {
+    const html = render({ ...incident, fix: {
+      id: 3, status: "no_safe_fix", proposal_status: "failed", expires_ts: 0,
+      model: null, diff: null, pr_url: null, reason: "Tests failed", steps: [],
+    } });
+    expect(html).toContain("No safe fix found");
+    expect(html).toContain("Retry fix");
+    expect(html).not.toContain("Approve fix attempt");
   });
 
   it("shows all quiet with no incidents", () => {

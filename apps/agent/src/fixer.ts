@@ -1,4 +1,5 @@
 import { relative, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { FlagMap } from "@blast/mapper";
 
 export type FixStep = { name: string; attempt: number; status: "running" | "passed" | "failed"; ms?: number; reason?: string; diff?: string };
@@ -6,6 +7,7 @@ export type FixProgress = { step?: FixStep; diff?: string; attempt?: number };
 export type Progress = (update: FixProgress) => void;
 
 export function redactFixText(text: string) {
+  text = stripVTControlCharacters(text);
   for (const [name, value] of Object.entries(process.env)) {
     if (/(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(name) && value && value.length >= 6) {
       text = text.replaceAll(value, "[REDACTED]");
@@ -14,13 +16,20 @@ export function redactFixText(text: string) {
   return text.replace(/\b(?:xai-|sk-|ghp_|gho_|github_pat_|ser\.)[\w-]{12,}/g, "[REDACTED]");
 }
 
+export class NoOpPatch extends Error {
+  constructor() {
+    super("The response made no source changes. Return a unified git diff with actual additions or removals that fix the reported bug. Include the mapped file path and enough context to apply the diff.");
+  }
+}
+
 export function patchFiles(diff: string, allowed: string[]) {
+  if (!diff.trim()) throw new NoOpPatch();
   const files = new Set<string>();
   let changed = 0, inHunk = false, file = "", fileChanges = 0;
   for (const line of diff.replace(/\n+$/, "").split("\n")) {
     const header = /^diff --git a\/([\w./-]+) b\/([\w./-]+)$/.exec(line);
     if (header) {
-      if (file && !fileChanges) throw new Error("Each diff file must contain a change");
+      if (file && !fileChanges) throw new NoOpPatch();
       const path = header[1]!;
       if (path !== header[2] || !allowed.includes(path) || path.split("/").includes("..") || files.has(path)) {
         throw new Error("Patch touches an unmapped file or changes a file path");
@@ -39,7 +48,8 @@ export function patchFiles(diff: string, allowed: string[]) {
       throw new Error("Supply a unified text diff for existing files only");
     }
   }
-  if (!fileChanges || changed > 40) throw new Error("Patch must change between 1 and 40 lines total");
+  if (!fileChanges) throw new NoOpPatch();
+  if (changed > 40) throw new Error("Patch must change between 1 and 40 lines total");
   return [...files];
 }
 
@@ -104,7 +114,7 @@ export async function createFixModel(config: { base?: string; key?: string; mode
         });
       if (!response.ok) throw new Error(`LLM patch request HTTP ${response.status}`);
       const content = (await response.json() as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content;
-      if (!content) throw new Error("LLM returned no unified diff");
+      if (!content) throw new NoOpPatch();
       const text = normalizeDiff(content);
       if (text.includes(key) || redactFixText(text) !== text || text.length > 48_000) throw new Error("LLM diff contained sensitive or excessive output");
       return text;
@@ -130,17 +140,26 @@ export async function measure<T>(progress: Progress, name: string, attempt: numb
 export async function findSafePatch(allowed: string[], requestPatch: (feedback: string) => Promise<string>,
   validate: (diff: string, paths: string[], attempt: number) => Promise<void>, progress: Progress) {
   const reasons: string[] = [];
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  let remaining = 3, noOpRetries = 2;
+  let feedback = "", lastFailure = "";
+  for (let attempt = 1; remaining > 0; attempt++) {
     try {
-      const diff = await measure(progress, "LLM patch", attempt, () => requestPatch(reasons.at(-1) ?? ""));
-      progress({ diff, attempt }); // saved before checks so rejected attempts stay inspectable
-      const paths = patchFiles(diff, allowed);
-      await validate(diff, paths, attempt);
-      return { diff, paths, attempt };
+      const diff = await measure(progress, "LLM patch", attempt, async () => {
+        const candidate = await requestPatch(feedback);
+        if (candidate.trim()) progress({ diff: candidate, attempt });
+        return { candidate, paths: patchFiles(candidate, allowed) };
+      });
+      await validate(diff.candidate, diff.paths, attempt);
+      return { diff: diff.candidate, paths: diff.paths, attempt };
     } catch (error) {
       const issue = error as { cmd?: string };
       const message = issue.cmd ? "A required worktree command failed" : error instanceof Error ? error.message : String(error);
-      reasons.push(redactFixText(message).slice(0, 600));
+      const reason = redactFixText(message).slice(0, 600);
+      reasons.push(reason);
+      if (error instanceof NoOpPatch && noOpRetries > 0) noOpRetries--;
+      else remaining--;
+      if (!(error instanceof NoOpPatch)) lastFailure = reason;
+      feedback = error instanceof NoOpPatch && lastFailure ? reason + "\nEarlier validation failure: " + lastFailure : reason;
     }
   }
   throw new Error(reasons.map((reason, i) => `Attempt ${i + 1}: ${reason}`).join(" | "));
