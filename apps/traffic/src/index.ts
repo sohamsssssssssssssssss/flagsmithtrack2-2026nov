@@ -23,7 +23,8 @@ function printStats(stats: TrafficStats, elapsedMs: number, sinceLastMs: number,
   const snapshot = stats.snapshot(sinceLastMs);
   console.log(
     `[SIMULATED TRAFFIC] ${formatDuration(elapsedMs)} | rps ${snapshot.rps.toFixed(1)} (target ${targetRps})` +
-      ` | total ${snapshot.total} | 5xx ${snapshot.total5xx} | err ${snapshot.errorRate.toFixed(1)}%`,
+      ` | total ${snapshot.total} | 5xx ${snapshot.total5xx} | err ${snapshot.errorRate.toFixed(1)}%` +
+      ` | connection failures ${snapshot.connectionFailures}`,
   );
   return snapshot;
 }
@@ -152,7 +153,7 @@ async function main(): Promise<void> {
     console.log(
       `[SIMULATED TRAFFIC] summary | elapsed ${formatDuration(now - startedAt)} | requests ${snapshot.total}` +
         ` | errors ${snapshot.totalErrors} (${snapshot.errorRate.toFixed(1)}%) | 5xx ${snapshot.total5xx}` +
-        ` | users ${users.length} (beta ${betaCount})`,
+        ` | connection failures ${snapshot.connectionFailures} | users ${users.length} (beta ${betaCount})`,
     );
   };
 

@@ -17,6 +17,7 @@ export type ShopSessionOptions = {
 
 type CartItem = { id: string; quantity: number };
 
+const RETRY_MS = 1_000;
 const SEARCH_CHANCE = 0.6;
 const RECS_CHANCE = 0.55;
 const CONFIG_CHANCE = 0.2;
@@ -66,7 +67,7 @@ function buildItems(products: unknown, random: () => number): CartItem[] {
 /**
  * One realistic shopping session:
  * [config] -> products -> [search] -> [recs] -> cart -> checkout[+discount].
- * Shop/network failures are counted, never thrown.
+ * HTTP failures are counted separately from connection failures, which are retried.
  */
 export class ShopSession {
   private readonly baseUrl: string;
@@ -76,6 +77,7 @@ export class ShopSession {
   private readonly random: () => number;
   private readonly timeoutMs: number;
   private readonly isStopped: (() => boolean) | undefined;
+  private unreachable = false;
 
   constructor(options: ShopSessionOptions) {
     this.baseUrl = options.baseUrl;
@@ -140,32 +142,32 @@ export class ShopSession {
     path: string,
     body?: unknown,
   ): Promise<unknown> {
-    if (this.stopped()) return null;
-    await this.limiter.acquire();
-    if (this.stopped()) return null;
-
+    const url = new URL(path, this.baseUrl);
     const headers: Record<string, string> = {
       "x-identity": user.identity,
       "x-cohort": user.cohort,
       "x-simulated": "1",
     };
-    const init: RequestInit = {
-      method,
-      headers,
-      signal: AbortSignal.timeout(this.timeoutMs),
-    };
-    if (body !== undefined) {
-      headers["content-type"] = "application/json";
-      init.body = JSON.stringify(body);
-    }
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const payload = body === undefined ? undefined : JSON.stringify(body);
 
-    let response: Response;
-    try {
-      response = await fetch(new URL(path, this.baseUrl), init);
-    } catch {
-      this.stats.recordFailure();
-      return null;
+    let response: Response | undefined;
+    while (!response && !this.stopped()) {
+      await this.limiter.acquire();
+      if (this.stopped()) return null;
+      try {
+        response = await fetch(url, { method, headers, body: payload, signal: AbortSignal.timeout(this.timeoutMs) });
+      } catch {
+        this.stats.recordConnectionFailure();
+        if (!this.unreachable) {
+          this.unreachable = true;
+          console.warn("[SIMULATED TRAFFIC] shop unreachable, retrying");
+        }
+        await delay(RETRY_MS);
+      }
     }
+    if (!response) return null;
+    this.unreachable = false;
 
     this.stats.recordStatus(response.status);
     if (!response.ok) {
