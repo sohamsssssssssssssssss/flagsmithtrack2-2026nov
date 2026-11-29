@@ -4,21 +4,24 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { tsImport } from "tsx/esm/api";
+import { listeningPids } from "./demo-process.mjs";
+import { fixWorktreePaths } from "./demo-worktrees.mjs";
 
 const root = new URL("../", import.meta.url);
 const rootPath = fileURLToPath(root);
 const git = (...args) => execFileSync("git", args, { cwd: rootPath, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const fail = (message) => { console.error(`STOPPED: ${message}`); process.exit(1); };
 
-if (git("status", "--porcelain")) fail("working tree has uncommitted changes; commit or stash them first");
-if (await fetch("http://localhost:4000/api/incidents", { signal: AbortSignal.timeout(1_000) }).then(() => true, () => false)) {
-  fail("the agent is running on :4000; stop it before resetting the demo");
+const agentPids = listeningPids(4000);
+if (agentPids.length) {
+  fail(`port :4000 is listening (PID ${agentPids.join(", ")}). Run: kill -TERM ${agentPids.join(" ")}`);
 }
+if (git("status", "--porcelain")) fail("working tree has uncommitted changes; commit or stash them first");
 try { git("rev-parse", "-q", "--verify", "refs/tags/demo-start"); } catch { fail("tag demo-start is missing; create it on the buggy demo commit first"); }
 
 const plan = [
   "hard-reset local demo to demo-start and force-push origin/demo",
-  "close open blast/fix-* PRs and delete their branches",
+  "close open blast/fix-* PRs and remove their branches and worktrees",
   "reset new_checkout OFF everywhere (verified) and ensure the beta_cohort override exists",
   "clear .blast runtime db and sandboxes (keeps flagmap.json and identities.json)",
 ];
@@ -35,19 +38,33 @@ git("push", "-q", "--force", "origin", "demo");
 console.log(`demo at ${git("rev-parse", "--short", "HEAD")} (demo-start), pushed`);
 
 // 2. Fix PRs and their branches from earlier takes.
-const prs = JSON.parse(execFileSync("gh", ["pr", "list", "--state", "open", "--json", "number,headRefName"], { encoding: "utf8" }));
-for (const pr of prs.filter((pr) => pr.headRefName.startsWith("blast/fix-"))) {
-  execFileSync("gh", ["pr", "close", String(pr.number), "--delete-branch", "--comment", "Closed by demo-prepare"], { stdio: "inherit" });
-  console.log(`closed PR #${pr.number} (${pr.headRefName})`);
+const gh = (...args) => execFileSync("gh", args, { cwd: rootPath, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+const fixPRs = () => JSON.parse(gh("pr", "list", "--state", "open", "--limit", "1000", "--json", "number,headRefName"))
+  .filter((pr) => pr.headRefName.startsWith("blast/fix-")).map((pr) => String(pr.number));
+const remoteRefs = () => git("ls-remote", "--heads", "origin", "blast/fix-*")
+  .split("\n").filter(Boolean).map((line) => line.split("\t")[1]);
+const worktrees = () => fixWorktreePaths(git("worktree", "list", "--porcelain", "-z"));
+const localBranches = () => git("for-each-ref", "--format=%(refname:short)", "refs/heads/blast/fix-*").split("\n").filter(Boolean);
+
+function cleanup(kind, list, remove) {
+  const items = list();
+  if (!items.length) console.log(`no ${kind} to clean up; skipping`);
+  for (const item of items) {
+    try {
+      remove(item);
+      console.log(`cleaned up ${kind}: ${item}`);
+    } catch (error) {
+      if (list().includes(item)) throw error;
+      console.log(`${kind} already gone; skipping: ${item}`);
+    }
+  }
 }
-for (const line of git("ls-remote", "--heads", "origin", "blast/fix-*").split("\n").filter(Boolean)) {
-  const ref = line.split("\t")[1].replace("refs/heads/", "");
-  git("push", "-q", "origin", "--delete", ref);
-  console.log(`deleted remote branch ${ref}`);
-}
-for (const branch of git("branch", "--list", "blast/fix-*").split("\n").map((b) => b.trim()).filter(Boolean)) {
-  git("branch", "-D", branch);
-}
+
+cleanup("fix PRs", fixPRs, (number) => gh("pr", "close", number, "--comment", "Closed by demo-prepare"));
+cleanup("remote fix branches", remoteRefs, (ref) => git("push", "-q", "origin", "--delete", ref));
+cleanup("fix worktrees", worktrees, (path) => git("worktree", "remove", "--force", "--", path));
+git("worktree", "prune");
+cleanup("local fix branches", localBranches, (branch) => git("branch", "-D", "--", branch));
 
 // 3. Flag state: reset runs its own verified confirmation.
 const reset = spawnSync(process.execPath, [fileURLToPath(new URL("./demo-reset.mjs", import.meta.url))], { stdio: "inherit", cwd: rootPath });

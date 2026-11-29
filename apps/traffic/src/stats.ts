@@ -7,6 +7,7 @@ export type StatsSnapshot = {
   total: number;
   totalErrors: number;
   total5xx: number;
+  connectionFailures: number;
   errorRate: number;
 };
 
@@ -14,6 +15,7 @@ export class TrafficStats {
   total = 0;
   totalErrors = 0;
   total5xx = 0;
+  connectionFailures = 0;
 
   private windowRequests = 0;
   private windowErrors = 0;
@@ -33,11 +35,8 @@ export class TrafficStats {
     }
   }
 
-  recordFailure(): void {
-    this.total += 1;
-    this.windowRequests += 1;
-    this.totalErrors += 1;
-    this.windowErrors += 1;
+  recordConnectionFailure(): void {
+    this.connectionFailures += 1;
   }
 
   snapshot(intervalMs: number): StatsSnapshot {
@@ -57,6 +56,7 @@ export class TrafficStats {
       total: this.total,
       totalErrors: this.totalErrors,
       total5xx: this.total5xx,
+      connectionFailures: this.connectionFailures,
       errorRate: this.total > 0 ? (this.totalErrors / this.total) * 100 : 0,
     };
   }
